@@ -24,6 +24,10 @@ class Vehicle;
 class VideoReceiver;
 class VideoSettings;
 
+
+class QQuickItem;
+
+
 class VideoManager : public QObject
 {
     Q_OBJECT
@@ -61,6 +65,14 @@ public:
     Q_INVOKABLE void startVideo();
     Q_INVOKABLE void stopRecording();
     Q_INVOKABLE void stopVideo();
+
+    // === ВНЕШНИЕ ВИДЕО-ПРИЁМНИКИ (НЕ МЕНЯЮТ СУЩЕСТВУЮЩУЮ ЛОГИКУ) ==================
+    Q_INVOKABLE bool extEnsureReceiver(const QString& name);
+    Q_INVOKABLE bool extBindWidget(const QString& name, QQuickItem* widget);
+    Q_INVOKABLE bool extSetUri(const QString& name, const QString& uriOrPath);
+    Q_INVOKABLE bool extStart(const QString& name, int rtspTimeoutSec = 5);
+    Q_INVOKABLE void extStop(const QString& name);
+    Q_INVOKABLE bool extIsStarted(const QString& name) const;
 
     void init(QQuickWindow *rootWindow);
     void cleanup();
@@ -132,6 +144,12 @@ private:
     QString _imageFile;
     QString _uvcVideoSourceID;
     Vehicle *_activeVehicle = nullptr;
+
+
+    VideoReceiver* _findReceiver(const QString& name) const;
+    VideoReceiver* _ensureReceiver(const QString& name);
+    void*          _ensureSink(VideoReceiver* r, QQuickItem* widget);
+    static QString _normalizeUri(const QString& uriOrPath);
 };
 
 /*===========================================================================*/

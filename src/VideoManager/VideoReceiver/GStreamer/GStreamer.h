@@ -35,5 +35,7 @@ bool initialize();
 void *createVideoSink(QQuickItem *widget, QObject *parent = nullptr);
 void releaseVideoSink(void *sink);
 VideoReceiver *createVideoReceiver(QObject *parent = nullptr);
+//Исправление бага
+void setVideoSinkWidget(void* sink, QQuickItem* widget);
 
 };

@@ -201,29 +201,57 @@ void _setGstEnvVars()
         qputenv("GTK_PATH", rootDir.toUtf8().constData());
     }
 #elif defined(Q_OS_WIN)
-    const QString binDir = appDir;
-    const QString libDir = QDir(binDir).filePath("../lib");
-    const QString pluginDir = QDir(libDir).filePath("gstreamer-1.0");
-    const QString gioMod = QDir(libDir).filePath("gio/modules");
-    const QString libexecDir = QDir(binDir).filePath("../libexec");
-    const QString scanner = QDir(libexecDir).filePath("gstreamer-1.0/gst-plugin-scanner");
-    const QString ptp = QDir(libexecDir).filePath("gstreamer-1.0/gst-ptp-helper");
+    // Корень GStreamer берём из QGC_GST_ROOT (обязателен для Win)
+    const QString rootOverride = qEnvironmentVariable("QGC_GST_ROOT"); // например C:\tools\gstreamer\1.0\msvc_x86_64
+    const QString rootDir = rootOverride.isEmpty() ? QString() : rootOverride;
+    const QString binDir     = rootDir.isEmpty() ? QString() : QDir(rootDir).filePath("bin");
+    const QString libDir     = rootDir.isEmpty() ? QString() : QDir(rootDir).filePath("lib");
+    const QString pluginDir  = libDir.isEmpty()  ? QString() : QDir(libDir).filePath("gstreamer-1.0");
+    const QString gioMod     = libDir.isEmpty()  ? QString() : QDir(libDir).filePath("gio/modules");
+    const QString libexecDir = rootDir.isEmpty() ? QString() : QDir(rootDir).filePath("libexec");
+    const QString scanner    = libexecDir.isEmpty()? QString() : QDir(libexecDir).filePath("gstreamer-1.0/gst-plugin-scanner");
+    const QString ptp        = libexecDir.isEmpty()? QString() : QDir(libexecDir).filePath("gstreamer-1.0/gst-ptp-helper");
 
-    if (QFileInfo::exists(pluginDir)) {
-        qputenv("GST_REGISTRY_REUSE_PLUGIN_SCANNER", "no");
-        qputenv("GIO_EXTRA_MODULES", gioMod.toUtf8().constData());
-        qputenv("GST_PTP_HELPER_1_0", ptp.toUtf8().constData());
-        qputenv("GST_PTP_HELPER", ptp.toUtf8().constData());
-        qputenv("GST_PLUGIN_SCANNER_1_0", scanner.toUtf8().constData());
-        qputenv("GST_PLUGIN_SCANNER", scanner.toUtf8().constData());
-        qputenv("GST_PLUGIN_SYSTEM_PATH_1_0", pluginDir.toUtf8().constData());
-        qputenv("GST_PLUGIN_SYSTEM_PATH", pluginDir.toUtf8().constData());
-        qputenv("GST_PLUGIN_PATH_1_0", pluginDir.toUtf8().constData());
-        qputenv("GST_PLUGIN_PATH", pluginDir.toUtf8().constData());
+    // Если QGC_GST_ROOT не задан — пусть лучше всё сразу упадёт с понятным логом
+    if (rootDir.isEmpty()) {
+        qCCritical(GStreamerLog) << "QGC_GST_ROOT not set. Please set it to your GStreamer root (e.g. C:/tools/gstreamer/1.0/msvc_x86_64)";
     }
+
+    // На Windows лучше выставить жёстко, а не «если пусто»
+    if (!gioMod.isEmpty()) {
+        qputenv("GIO_EXTRA_MODULES",                 gioMod.toUtf8());
+    }
+    if (!ptp.isEmpty()) {
+        qputenv("GST_PTP_HELPER_1_0",                ptp.toUtf8());
+        qputenv("GST_PTP_HELPER",                    ptp.toUtf8());
+    }
+    if (!scanner.isEmpty()) {
+        qputenv("GST_PLUGIN_SCANNER_1_0",            scanner.toUtf8());
+        qputenv("GST_PLUGIN_SCANNER",                scanner.toUtf8());
+    }
+    if (!pluginDir.isEmpty()) {
+        qputenv("GST_PLUGIN_SYSTEM_PATH_1_0",        pluginDir.toUtf8());
+        qputenv("GST_PLUGIN_SYSTEM_PATH",            pluginDir.toUtf8());
+        qputenv("GST_PLUGIN_PATH_1_0",               pluginDir.toUtf8());
+        qputenv("GST_PLUGIN_PATH",                   pluginDir.toUtf8());
+    }
+    qputenv("GST_REGISTRY_REUSE_PLUGIN_SCANNER", "no");
+
+    // PATH для dll’ек
+    if (!binDir.isEmpty()) {
+        QByteArray path = qgetenv("PATH");
+        const QByteArray add = QString(binDir + ";").toUtf8();
+        if (!path.startsWith(add) && !path.contains(add)) {
+            qputenv("PATH", add + path);
+        }
+    }
+
+    // Для диагностики — вывалим ключевые переменные
+    qCDebug(GStreamerLog) << "QGC_GST_ROOT =" << rootDir;
+    qCDebug(GStreamerLog) << "GST_PLUGIN_PATH =" << qEnvironmentVariable("GST_PLUGIN_PATH");
+    qCDebug(GStreamerLog) << "PATH (prefix)   =" << QString::fromUtf8(qgetenv("PATH")).left(200);
 #endif
 }
-
 void _checkPlugin(gpointer data, gpointer user_data)
 {
     GstPlugin *plugin = static_cast<GstPlugin*>(data);
@@ -400,6 +428,27 @@ bool initialize()
 
     _registerPlugins();
 
+#ifndef QGC_GST_STATIC_BUILD
+    // Если после init не видим 'tee' — принудительно просканируем папку плагинов и подгрузим coreelements
+    if (!gst_element_factory_find("tee")) {
+        const QString pluginDir =
+            qEnvironmentVariable("GST_PLUGIN_PATH_1_0").isEmpty()
+                ? qEnvironmentVariable("GST_PLUGIN_PATH")
+                : qEnvironmentVariable("GST_PLUGIN_PATH_1_0");
+
+        if (!pluginDir.isEmpty()) {
+            qCWarning(GStreamerLog) << "GStreamer: 'tee' not found. Scanning plugin dir:" << pluginDir;
+            gst_registry_scan_path(gst_registry_get(), pluginDir.toUtf8().constData());
+            (void) gst_plugin_load_by_name("coreelements");
+        }
+
+        if (!gst_element_factory_find("tee")) {
+            qCCritical(GStreamerLog) << "GStreamer: still no 'tee' after scanning. Check plugin dir and PATH.";
+            return false;
+        }
+    }
+#endif
+
     if (!_verifyPlugins()) {
         qCCritical(GStreamerLog) << "Failed to verify plugins - Check your GStreamer setup";
         return false;
@@ -440,6 +489,19 @@ void releaseVideoSink(void *sink)
 VideoReceiver *createVideoReceiver(QObject *parent)
 {
     return new GstVideoReceiver(parent);
+}
+
+void setVideoSinkWidget(void* sink, QQuickItem* widget)
+{
+    if (!sink) {
+        return;
+    }
+
+    GstElement* videoSinkBin = GST_ELEMENT(sink);
+
+    // Указываем новому sink, куда выводить изображение.
+    // Это решает проблему, когда видео пропадает после отделения окна.
+    g_object_set(videoSinkBin, "widget", widget, NULL);
 }
 
 } // namespace GStreamer

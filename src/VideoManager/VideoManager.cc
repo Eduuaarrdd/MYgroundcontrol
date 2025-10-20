@@ -472,13 +472,13 @@ bool VideoManager::_updateVideoUri(VideoReceiver *receiver, const QString &uri)
         return false;
     }
 
-    if ((uri == receiver->uri()) && !receiver->uri().isNull()) {
+    const QString norm = _normalizeUri(uri);  // <== переводим C:\foo.mp4 -> file:///C:/foo.mp4
+    if ((norm == receiver->uri()) && !receiver->uri().isNull()) {
         return false;
     }
 
-    qCDebug(VideoManagerLog) << "New Video URI" << uri;
-
-    receiver->setUri(uri);
+    qCDebug(VideoManagerLog) << "New Video URI" << norm;
+    receiver->setUri(norm);
 
     return true;
 }
@@ -808,4 +808,195 @@ FinishVideoInitialization::~FinishVideoInitialization()
 void FinishVideoInitialization::run()
 {
     VideoManager::instance()->startVideo();
+}
+
+/* ================== ВНЕШНИЕ ВИДЕО-ПРИЁМНИКИ: РЕАЛИЗАЦИЯ ====================== */
+
+VideoReceiver* VideoManager::_findReceiver(const QString& name) const
+{
+    for (auto* r : _videoReceivers) {
+        if (r && r->name() == name) return r;
+    }
+    return nullptr;
+}
+
+VideoReceiver* VideoManager::_ensureReceiver(const QString& name)
+{
+    if (auto* r = _findReceiver(name)) return r;
+
+    VideoReceiver* receiver = QGCCorePlugin::instance()->createVideoReceiver(const_cast<VideoManager*>(this));
+    if (!receiver) {
+        qCCritical(VideoManagerLog) << "extEnsureReceiver: failed to create receiver for" << name;
+        return nullptr;
+    }
+    receiver->setName(name);
+
+    // Инициализируем МИНИМАЛЬНО, без жёсткой привязки к окну/виджету.
+    // Виджет и sink создадим позднее в extBindWidget().
+    receiver->setWidget(nullptr);
+    receiver->setSink(nullptr);
+
+    // Подписки такие же, как в _initVideoReceiver (ничего не меняем в чужих методах):
+    (void) connect(receiver, &VideoReceiver::onStartComplete, this, [this, receiver](VideoReceiver::STATUS status) {
+        if (!receiver) return;
+        qCDebug(VideoManagerLog) << "EXT Video" << receiver->name() << "start complete:" << status;
+        switch (status) {
+        case VideoReceiver::STATUS_OK:
+            receiver->setStarted(true);
+            if (receiver->sink()) receiver->startDecoding(receiver->sink());
+            break;
+        case VideoReceiver::STATUS_INVALID_URL:
+        case VideoReceiver::STATUS_INVALID_STATE:
+            break;
+        default:
+            _restartVideo(receiver);
+            break;
+        }
+    });
+
+    (void) connect(receiver, &VideoReceiver::onStopComplete, this, [this, receiver](VideoReceiver::STATUS status) {
+        receiver->setStarted(false);
+        qCDebug(VideoManagerLog) << "EXT Stop complete" << receiver->name() << receiver->uri() << "status:" << status;
+        if (status != VideoReceiver::STATUS_INVALID_URL) {
+            QTimer::singleShot(1000, receiver, [this, receiver]() { _startReceiver(receiver); });
+        }
+    });
+
+    (void) connect(receiver, &VideoReceiver::streamingChanged, this, [this, receiver](bool active) {
+        if (!receiver->isThermal()) { _streaming = active; emit streamingChanged(); }
+    });
+    (void) connect(receiver, &VideoReceiver::decodingChanged, this, [this, receiver](bool active) {
+        if (!receiver->isThermal()) { _decoding = active; emit decodingChanged(); }
+    });
+    (void) connect(receiver, &VideoReceiver::recordingChanged, this, [this, receiver](bool active) {
+        if (!receiver->isThermal()) {
+            _recording = active;
+            if (!active) _subtitleWriter->stopCapturingTelemetry();
+            emit recordingChanged(_recording);
+        }
+    });
+    (void) connect(receiver, &VideoReceiver::recordingStarted, this, [this, receiver](const QString &filename) {
+        if (!receiver->isThermal()) _subtitleWriter->startCapturingTelemetry(filename, videoSize());
+    });
+    (void) connect(receiver, &VideoReceiver::videoSizeChanged, this, [this, receiver](QSize size) {
+        if (!receiver->isThermal()) { _videoSize = size; emit videoSizeChanged(); }
+    });
+    (void) connect(receiver, &VideoReceiver::videoStreamInfoChanged, this, [this, receiver]() {
+        (void) _updateAutoStream(receiver);
+    });
+
+    _videoReceivers.append(receiver);
+    return receiver;
+}
+
+void* VideoManager::_ensureSink(VideoReceiver* r, QQuickItem* widget)
+{
+    if (!r || !widget) return nullptr;
+    if (r->sink()) return r->sink();
+
+#ifdef QGC_GST_STREAMING
+    if (r->sink()) {
+        GStreamer::setVideoSinkWidget(r->sink(), widget);
+    }
+#endif
+
+#ifdef QGC_GST_STREAMING
+    void* sink = QGCCorePlugin::instance()->createVideoSink(widget, r);
+    if (!sink) {
+        qCCritical(VideoManagerLog) << "extBindWidget: createVideoSink() failed for" << r->name();
+        return nullptr;
+    }
+    r->setSink(sink);
+#else
+    Q_UNUSED(widget)
+#endif
+    return r->sink();
+}
+
+
+QString VideoManager::_normalizeUri(const QString& uriOrPath)
+{
+    QString s = uriOrPath.trimmed();
+    if (s.isEmpty()) return s;
+
+    // Если это уже URI (схема://), оставляем как есть
+    const int schemeIdx = s.indexOf("://");
+    if (schemeIdx > 0) return s;
+
+    // Windows-путь -> file:///
+#if defined(Q_OS_WIN)
+    QString t = s;
+    t.replace('\\', '/');                // C:/foo/bar.mp4
+    if (t.size() >= 2 && t[1] == ':') {  // диск:
+        return QStringLiteral("file:///") + t;
+    }
+#endif
+    // Относительный/абсолютный unix-путь
+    if (s.startsWith('/')) return QStringLiteral("file://") + s;
+    return s;
+}
+
+/* ---------- Q_INVOKABLE интерфейс ---------- */
+
+bool VideoManager::extEnsureReceiver(const QString& name)
+{
+    return (_ensureReceiver(name) != nullptr);
+}
+
+bool VideoManager::extBindWidget(const QString& name, QQuickItem* widget)
+{
+    VideoReceiver* r = _ensureReceiver(name);
+    if (!r) return false;
+
+    r->setWidget(widget);
+    (void) _ensureSink(r, widget);
+
+    #ifdef QGC_GST_STREAMING
+        // Если sink уже существует — перебиндим его на новый QQuickItem.
+        // Это ключевая правка, которая устраняет "отвал" видео
+     // при переносе окна или создании нового.
+        if (r->sink()) {
+            GStreamer::setVideoSinkWidget(r->sink(), widget);
+        }
+    #endif
+
+    // Если уже стартовали ранее — сразу начинаем декодирование
+    if (r->started() && r->sink()) r->startDecoding(r->sink());
+    return true;
+}
+
+bool VideoManager::extSetUri(const QString& name, const QString& uriOrPath)
+{
+    VideoReceiver* r = _ensureReceiver(name);
+    if (!r) return false;
+    const QString norm = _normalizeUri(uriOrPath);
+    if (norm == r->uri()) return true;
+    return _updateVideoUri(r, norm);
+}
+
+bool VideoManager::extStart(const QString& name, int rtspTimeoutSec)
+{
+    VideoReceiver* r = _ensureReceiver(name);
+    if (!r) return false;
+    if (r->uri().isEmpty()) {
+        qCWarning(VideoManagerLog) << "extStart: empty URI for" << name;
+        return false;
+    }
+    // Обход глобального hasVideo(): запускаем адресно
+    if (r->started()) return true;
+    const QString source = _videoSettings->videoSource()->rawValue().toString();
+    const uint32_t timeout = ((source == VideoSettings::videoSourceRTSP) ? uint32_t(rtspTimeoutSec) : 3u);
+    r->start(timeout);
+    return true;
+}
+
+void VideoManager::extStop(const QString& name)
+{
+    if (auto* r = _findReceiver(name)) _stopReceiver(r);
+}
+
+bool VideoManager::extIsStarted(const QString& name) const
+{
+    if (auto* r = _findReceiver(name)) return r->started();
+    return false;
 }

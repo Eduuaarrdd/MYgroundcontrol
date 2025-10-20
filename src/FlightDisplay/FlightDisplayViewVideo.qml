@@ -16,6 +16,7 @@ import QGroundControl.FlightDisplay
 import QGroundControl.FlightMap
 
 import QGroundControl.Controls
+import QtQuick.Window
 
 
 
@@ -233,4 +234,155 @@ Item {
             property int zoom: 0
         }
     }
+
+    // ===== [ВНЕШНИЕ ВИДЕО ОКНА] ===========================================
+    // Окно #2
+    Window {
+        id: extVideoWin2
+        width: 960
+        height: 540
+        visible: false
+        title: "External Video #2"
+
+        QGCVideoBackground {
+            id: extVideoItem2
+            objectName: "extVideo2"      // ВАЖНО: совпадает с именем приёмника в C++ (extEnsureReceiver/bind)
+            anchors.fill: parent
+            focus: true
+        }
+
+        Component.onCompleted: {
+            // Создаём приёмник, и привязываем виджет
+            QGroundControl.videoManager.extEnsureReceiver("extVideo2")
+            QGroundControl.videoManager.extBindWidget("extVideo2", extVideoItem2)
+        }
+    }
+
+    // Окно #3
+    Window {
+        id: extVideoWin3
+        width: 960
+        height: 540
+        visible: false
+        title: "External Video #3"
+
+        QGCVideoBackground {
+            id: extVideoItem3
+            objectName: "extVideo3"
+            anchors.fill: parent
+            focus: true
+        }
+
+        Component.onCompleted: {
+            QGroundControl.videoManager.extEnsureReceiver("extVideo3")
+            QGroundControl.videoManager.extBindWidget("extVideo3", extVideoItem3)
+        }
+    }
+
+    // ===== [КНОПКА ДЛЯ ВЫЗОВА ПАНЕЛИ] =====================================
+    // Маленькая кнопка в углу, открывает попап с формами
+    Button {
+        id: openExtPanelBtn
+        text: "\u25A1 Video"
+        anchors.left: parent.left
+        anchors.bottom: parent.bottom
+        anchors.margins: 12
+        z: 1000000
+        focus: false
+        onClicked: extPanel.open()
+    }
+
+    // ===== [ПОПАП-ПАНЕЛЬ УПРАВЛЕНИЯ ВНЕШНИМИ ПОТОКАМИ] =====================
+    Popup {
+        id: extPanel
+        modal: true                 // <--- чтобы клики точно не съедались картой/PinchArea
+        focus: true
+        closePolicy: Popup.CloseOnEscape | Popup.CloseOnPressOutside
+        x: 16
+        y: parent.height - implicitHeight - 16
+        z: 1000001
+        padding: 12
+
+        background: Rectangle {
+            radius: 8
+            color: "#1e1e1e"
+            opacity: 0.95
+            border.color: "#444"
+        }
+
+        Column {
+            spacing: 10
+
+            Label { text: "External streams"; color: "white"; font.bold: true }
+
+            // --- Управление потоком #2 ---
+            Row {
+                spacing: 8
+                TextField {
+                    id: uri2
+                    width: 420
+                    placeholderText: "URI/путь для #2 (rtsp://, udp://, file:///...)"
+                    selectByMouse: true
+                    focus: true
+                }
+                Button {
+                    text: "Open #2"
+                    onClicked: {
+                        // Нормализация пути делается в C++ (extSetUri)
+                        if (uri2.text.length === 0) return;
+                        QGroundControl.videoManager.extSetUri("extVideo2", uri2.text)
+                        extVideoWin2.visible = true
+                        // RTSP timeout, например 5 сек (настраиваемый)
+                        QGroundControl.videoManager.extStart("extVideo2", 5)
+                    }
+                }
+                Button {
+                    text: "Stop #2"
+                    onClicked: QGroundControl.videoManager.extStop("extVideo2")
+                }
+                Button {
+                    text: "Hide #2"
+                    onClicked: extVideoWin2.visible = false
+                }
+            }
+
+            // --- Управление потоком #3 ---
+            Row {
+                spacing: 8
+                TextField {
+                    id: uri3
+                    width: 420
+                    placeholderText: "URI/путь для #3 (rtsp://, udp://, file:///...)"
+                    selectByMouse: true
+                }
+                Button {
+                    text: "Open #3"
+                    onClicked: {
+                        if (uri3.text.length === 0) return;
+                        QGroundControl.videoManager.extSetUri("extVideo3", uri3.text)
+                        extVideoWin3.visible = true
+                        QGroundControl.videoManager.extStart("extVideo3", 5)
+                    }
+                }
+                Button {
+                    text: "Stop #3"
+                    onClicked: QGroundControl.videoManager.extStop("extVideo3")
+                }
+                Button {
+                    text: "Hide #3"
+                    onClicked: extVideoWin3.visible = false
+                }
+            }
+
+            // Подсказки
+            Text {
+                text: "Примеры:  rtsp://10.0.0.5:8554/stream   |   udp://0.0.0.0:5600   |   file:///C:/video/test.mp4"
+                color: "#bbb"
+                wrapMode: Text.Wrap
+                width: 720
+            }
+        }
+    }
+
+
 }
